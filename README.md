@@ -9,6 +9,7 @@ AI-powered real estate advisor for the Croatian market. Chat in Croatian or Engl
 ## What It Does
 
 - **Natural-language search** — ask for properties by city, price, area, rooms, or vibe ("sea view", "quiet neighborhood")
+- **New listings** — find freshly posted properties within the last N hours
 - **11 categories** — flats, houses, land, business spaces, holiday properties, garages — each available for sale and/or rent
 - **Semantic search** — AI vector similarity search using pgvector embeddings
 - **Market analysis** — neighborhood stats, price/m² comparisons, deal detection, price trends over time
@@ -19,7 +20,10 @@ AI-powered real estate advisor for the Croatian market. Chat in Croatian or Engl
 - **Price trends** — historical price/m² charts by location and category
 - **Email alerts** — subscribe to daily digests matching your criteria (city, price, area, rooms, category)
 - **Bilingual** — Croatian by default, switch to English with one click
-- **Admin dashboard** — listing stats, API metrics, chat session viewer, eval runner
+- **Comparables** — find similar properties by price/m² for any listing
+- **Streaming chat** — real-time SSE token streaming for instant feedback
+- **LLM evaluation framework** — automated quality scoring across 25 test cases with an LLM judge
+- **Admin dashboard** — listing stats, API metrics, cache management, chat session viewer, eval runner
 
 ---
 
@@ -179,7 +183,9 @@ index.html (chat UI)  /  map.html (interactive map)
 | Database | PostgreSQL 16 + pgvector, Spring Data JPA, Flyway |
 | Logging | Logback — human-readable (default) or JSON (`json-logging` profile) |
 | Security | Spring Security (HTTP Basic Auth for admin endpoints) |
+| Caching | Caffeine (local dev) / Redis (production) with per-cache TTLs |
 | Monitoring | Micrometer + Prometheus (`/actuator/prometheus`), custom HealthIndicators |
+| Tracing | OpenTelemetry OTLP exporter (Jaeger for local dev) |
 | Email | Resend API (subscription digests) |
 | Browser automation | Playwright for Java 1.44.0 (cookie refresh) |
 | Build | Maven, multi-stage Docker build |
@@ -214,6 +220,10 @@ index.html (chat UI)  /  map.html (interactive map)
 | `POST` | `/api/admin/trigger-embed-batch?limit=100` | Generate embeddings for listings |
 | `POST` | `/api/admin/trigger-rate-refresh` | Manually trigger bank rate scraper |
 | `POST` | `/api/admin/trigger-snapshot?recalcDays=N` | Compute/recalculate price snapshots |
+| `GET` | `/api/admin/cache` | List all caches with sizes and hit/miss stats |
+| `GET` | `/api/admin/cache/{name}` | Dump all entries for a single cache |
+| `DELETE` | `/api/admin/cache/{name}` | Evict all entries from a single cache |
+| `DELETE` | `/api/admin/cache` | Evict everything from every cache |
 | `GET` | `/api/admin/api-metrics` | API call metrics |
 | `GET` | `/api/admin/listing-stats` | Per-category listing counts and enrichment stats |
 | `GET` | `/api/admin/snapshot-stats` | Price snapshot statistics |
@@ -322,6 +332,10 @@ SKIP_INITIAL_LOAD=true docker-compose up --build
 | `MORTGAGE_RATES_ENABLED` | Enable/disable rate scraper | `true` |
 | `ADMIN_USER` | Admin username for `/api/admin/**` | `admin` |
 | `ADMIN_PASSWORD` | Admin password for `/api/admin/**` | required |
+| `CACHE_TYPE` | Cache backend: `caffeine` (local), `redis` (prod), `none` (CI) | `caffeine` |
+| `REDIS_URL` | Redis connection URL (Railway provides automatically) | — |
+| `TRACING_SAMPLING_PROBABILITY` | OpenTelemetry sampling rate (0.0–1.0) | `0.0` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP collector endpoint | `http://localhost:4318/v1/traces` |
 | `JAVA_TOOL_OPTIONS` | JVM flags (configurable without rebuild) | `-Xms256m -Xmx512m` |
 | `SPRING_PROFILES_ACTIVE` | Activate profiles (e.g. `json-logging` for JSON logs) | — |
 | `PLAYWRIGHT_CHROMIUM_PATH` | System Chromium path | `/usr/bin/chromium` |
@@ -395,6 +409,76 @@ Activate with `SPRING_PROFILES_ACTIVE=prod` for stricter defaults:
 - Graceful shutdown with 30s drain timeout
 
 Combine profiles: `SPRING_PROFILES_ACTIVE=prod,json-logging`
+
+---
+
+## Caching
+
+Tool results are cached to reduce database load and LLM latency. Backend is controlled by `CACHE_TYPE`:
+
+| Mode | Use case | Notes |
+|------|----------|-------|
+| `caffeine` | Local dev (default) | In-memory, per-cache TTLs, introspectable via `/api/admin/cache` |
+| `redis` | Production (Railway) | Spring Data Redis, `REDIS_URL` set automatically by Railway |
+| `none` | CI / tests | No-op cache manager, zero dependencies |
+
+Per-cache TTLs:
+
+| Cache | TTL | What it caches |
+|-------|-----|----------------|
+| `priceStats` | 6h | Avg/median price/m² from daily snapshots |
+| `neighborhoodStats` | 1h | Live aggregate stats per location |
+| `priceTrend` | 6h | Bucketed price/m² time series |
+| `pipelineStatus` | 60s | DB counts and sync timestamps |
+| `bankRates` | 24h | Scraped mortgage rates (evicted on refresh) |
+| `rentalYield` | 1h | Rental yield calculations |
+
+Cache errors are logged and swallowed — a Redis outage never takes down the app.
+
+---
+
+## Distributed Tracing
+
+OpenTelemetry OTLP exporter is built in. Local dev uses Jaeger (included in `docker-compose.yml`):
+
+```bash
+# Enable tracing (default: 0% sampling)
+TRACING_SAMPLING_PROBABILITY=1.0 docker-compose up
+
+# View traces
+open http://localhost:16686   # Jaeger UI
+```
+
+AspectJ CTW weaves tracing spans into every `@Tool` method automatically — no Spring AOP proxies needed.
+
+---
+
+## LLM Evaluation Framework
+
+Automated quality testing with 25 test cases across 9 categories (search, semantic search, market analysis, deals, listing details, mortgage, rental yield, identity, multi-tool). Each eval run:
+
+1. Sends each test question to the orchestrator agent (fresh session per question)
+2. Records actual tool calls via AspectJ-based `ToolCallRecorder`
+3. Computes **tool score** (Jaccard similarity of expected vs actual tools, scaled 1–5)
+4. Computes **keyword coverage** (presence of expected keywords in response, scaled 1–5)
+5. Calls an **LLM judge** (GPT-4o-mini with `response_format=json_object`) that scores accuracy, completeness, relevance, and language (each 1–5)
+
+Run evals from the admin dashboard or via `POST /api/admin/eval/start`. Results are stored in `eval_runs` / `eval_results` tables and viewable at `/admin.html`.
+
+Test cases are defined in `src/main/resources/eval/test-cases.jsonl`.
+
+---
+
+## Deployment
+
+The app is deployed on **Railway** with auto-deploy from the `master` branch.
+
+- **Custom domain**: [nekretnine-ai.com](https://nekretnine-ai.com)
+- **Docker**: multi-stage build (Alpine compile → Debian runtime with Playwright Chromium)
+- **Services**: PostgreSQL 16 + pgvector, Redis (cache), app container
+- **Profiles**: `prod,json-logging` for production
+
+Railway provides `DATABASE_URL`, `REDIS_URL`, and port binding automatically. Secrets (`OPENAI_API_KEY`, `TAVILY_API_KEY`, `RESEND_API_KEY`, `INDEXHR_COOKIE`, `ADMIN_PASSWORD`) are set in Railway's environment variables.
 
 ---
 
