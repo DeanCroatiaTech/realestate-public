@@ -1,6 +1,6 @@
 # Croatian Real Estate AI Agent
 
-AI-powered real estate advisor for the Croatian market. Chat in Croatian or English, search 190,000+ property listings across 11 categories (flats, houses, land, business spaces, holiday properties, garages — both sale and rent), get mortgage calculations with real bank rates, and receive daily email alerts — all backed by live data.
+AI-powered real estate advisor for the Croatian market. Chat in Croatian or English, search 210,000+ property listings across 11 categories (flats, houses, land, business spaces, holiday properties, garages — both sale and rent), get mortgage calculations with real bank rates, and receive daily email alerts — all backed by live data.
 
 **Live app:** [https://nekretnine-ai.com](https://nekretnine-ai.com/) (or `http://localhost:8080` for local dev)
 
@@ -22,7 +22,8 @@ AI-powered real estate advisor for the Croatian market. Chat in Croatian or Engl
 - **Bilingual** — Croatian by default, switch to English with one click
 - **Comparables** — find similar properties by price/m² for any listing
 - **Streaming chat** — real-time SSE token streaming for instant feedback
-- **LLM evaluation framework** — automated quality scoring across 25 test cases with an LLM judge
+- **Data quality** — automatic detection and flagging of foreign listings (overseas properties with fake Croatian addresses)
+- **LLM evaluation framework** — automated quality scoring across 43 test cases with an LLM judge
 - **Admin dashboard** — listing stats, API metrics, cache management, chat session viewer, eval runner
 
 ---
@@ -38,7 +39,7 @@ The system runs **three independent AI pipelines**, each with its own trigger:
                                     │  orchestrator_agent (GPT-4o-mini)│
                                     │       │                          │
                                     │       ├── searchListings         │
-                                    │       ├── semanticSearch         │
+                                    │       ├── semanticSearchListings │
                                     │       ├── getNewListings         │
                                     │       ├── getNeighborhoodStats   │
                                     │       ├── getPriceStats          │
@@ -47,8 +48,8 @@ The system runs **three independent AI pipelines**, each with its own trigger:
                                     │       ├── findDeals              │
                                     │       ├── findMotivatedSellers   │
                                     │       ├── getListingHistory      │
-                                    │       ├── findComparables        │
-                                    │       ├── findComparablesByParams│
+                                    │       ├── findComparablesByUrl   │
+                                    │       ├── findComparablesByAttributes│
                                     │       ├── calculateMortgage      │
                                     │       ├── calculateAffordability │
                                     │       ├── getCurrentMortgageRates│
@@ -99,10 +100,10 @@ flowchart TD
     direction TB
     C_START(( START ))
     C_AGENT[orchestrator_agent — GPT-4o-mini]
-    C_TOOLS[Tools: searchListings, semanticSearch, getNewListings,
+    C_TOOLS[Tools: searchListings, semanticSearchListings, getNewListings,
     getNeighborhoodStats, getPriceStats, getPriceTrend, getPipelineStatus,
     findDeals, findMotivatedSellers, getListingHistory,
-    findComparables, findComparablesByParams,
+    findComparablesByUrl, findComparablesByAttributes,
     calculateMortgage, calculateAffordability, getCurrentMortgageRates,
     estimateRentalYield, subscribeToAlerts, unsubscribeFromAlerts]
     C_END(( END ))
@@ -189,7 +190,7 @@ index.html (chat UI)  /  map.html (interactive map)
 | Email | Resend API (subscription digests) |
 | Browser automation | Playwright for Java 1.44.0 (cookie refresh) |
 | Build | Maven, multi-stage Docker build |
-| Testing | JUnit 5 + Mockito (295 tests, ~65% instruction coverage) |
+| Testing | JUnit 5 + Mockito (324 tests, ~65% instruction coverage) |
 | Scheduling | Spring `@Scheduled` |
 
 ---
@@ -391,7 +392,7 @@ HTTP access log (`RequestLoggingFilter`) logs every request as `METHOD /uri STAT
 
 ## Structured Logging
 
-Default: human-readable console output. For JSON structured logging (Railway, ELK, CloudWatch):
+Default: human-readable console output. For JSON structured logging (ELK, CloudWatch):
 
 ```bash
 SPRING_PROFILES_ACTIVE=json-logging docker-compose up
@@ -419,7 +420,7 @@ Tool results are cached to reduce database load and LLM latency. Backend is cont
 | Mode | Use case | Notes |
 |------|----------|-------|
 | `caffeine` | Local dev (default) | In-memory, per-cache TTLs, introspectable via `/api/admin/cache` |
-| `redis` | Production (Railway) | Spring Data Redis, `REDIS_URL` set automatically by Railway |
+| `redis` | Production (optional) | Spring Data Redis, requires `REDIS_URL` |
 | `none` | CI / tests | No-op cache manager, zero dependencies |
 
 Per-cache TTLs:
@@ -455,7 +456,7 @@ AspectJ CTW weaves tracing spans into every `@Tool` method automatically — no 
 
 ## LLM Evaluation Framework
 
-Automated quality testing with 25 test cases across 9 categories (search, semantic search, market analysis, deals, listing details, mortgage, rental yield, identity, multi-tool). Each eval run:
+Automated quality testing with 43 test cases across 11 categories (search, semantic search, market analysis, deals, listing details, mortgage, rental yield, language, identity, subscriptions, multi-tool). Each eval run:
 
 1. Sends each test question to the orchestrator agent (fresh session per question)
 2. Records actual tool calls via AspectJ-based `ToolCallRecorder`
@@ -471,14 +472,29 @@ Test cases are defined in `src/main/resources/eval/test-cases.jsonl`.
 
 ## Deployment
 
-The app is deployed on **Railway** with auto-deploy from the `master` branch.
+The app is self-hosted on **Hetzner Cloud** (cax31 ARM, 4 vCPU, 8GB RAM, Nuremberg).
 
 - **Custom domain**: [nekretnine-ai.com](https://nekretnine-ai.com)
 - **Docker**: multi-stage build (Alpine compile → Debian runtime with Playwright Chromium)
-- **Services**: PostgreSQL 16 + pgvector, Redis (cache), app container
-- **Profiles**: `prod,json-logging` for production
+- **Services**: PostgreSQL 16 + pgvector, app container, Caddy (reverse proxy + auto-SSL)
+- **Cache**: Caffeine (in-memory) — no Redis required
+- **Profiles**: `prod` for production
+- **Infrastructure as Code**: Terraform (`hetzner/main.tf`)
 
-Railway provides `DATABASE_URL`, `REDIS_URL`, and port binding automatically. Secrets (`OPENAI_API_KEY`, `TAVILY_API_KEY`, `RESEND_API_KEY`, `INDEXHR_COOKIE`, `ADMIN_PASSWORD`) are set in Railway's environment variables.
+### Deploy
+
+```bash
+# First-time server setup (installs Docker, copies compose + Caddyfile)
+sh hetzner/setup.sh
+
+# Copy secrets to server
+scp -i hetzner/ssh_key hetzner/.env root@<SERVER_IP>:/app/.env
+
+# Deploy (syncs source, builds on server, starts all services)
+sh hetzner/deploy.sh
+```
+
+Secrets (`OPENAI_API_KEY`, `TAVILY_API_KEY`, `RESEND_API_KEY`, `INDEXHR_COOKIE`, `ADMIN_PASSWORD`, etc.) are configured in `hetzner/.env` (not checked into git). See `hetzner/.env.example` for the full list.
 
 ---
 
